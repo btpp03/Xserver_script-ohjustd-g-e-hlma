@@ -121,6 +121,8 @@ case "$proto" in
       [ "$ins" = "1" ] || [ "$ins" = "true" ] && outbound_insecure="true"
       alins=$(echo "$query" | grep -o 'allowInsecure=[^&]*' | cut -d= -f2)
       [ "$alins" = "1" ] || [ "$alins" = "true" ] && outbound_insecure="true"
+      alpn_raw=$(echo "$query" | grep -o 'alpn=[^&]*' | cut -d= -f2)
+      [ "$alpn_raw" = "h3" ] && outbound_alpn="h3"
     fi
     [ -z "$outbound_host" ] && outbound_host="$outbound_server"
     [ -z "$outbound_sni" ] && outbound_sni="$outbound_server"
@@ -347,12 +349,20 @@ case "$outbound_type" in
   vless)
     jq_outbound="$jq_outbound,\"uuid\":\"$outbound_uuid\""
     [ -n "$outbound_flow" ] && jq_outbound="$jq_outbound,\"flow\":\"$outbound_flow\""
-    if [ "$outbound_transport_type" != "tcp" ]; then
+    if [ "$outbound_transport_type" = "quic" ]; then
+      jq_outbound="$jq_outbound,\"transport\":{\"type\":\"quic\"}"
+    elif [ "$outbound_transport_type" != "tcp" ]; then
       jq_outbound="$jq_outbound,\"transport\":{\"type\":\"$outbound_transport_type\",\"path\":\"$outbound_path\",\"headers\":{\"Host\":\"$outbound_host\"}}"
     fi
     tls_enabled="false"
     [ "$outbound_security" = "tls" ] || [ "$outbound_security" = "reality" ] && tls_enabled="true"
-    tls_json="{\"enabled\":$tls_enabled,\"server_name\":\"$outbound_sni\",\"insecure\":$outbound_insecure,\"utls\":{\"enabled\":true,\"fingerprint\":\"$outbound_fingerprint\"}"
+    if [ "$outbound_transport_type" = "quic" ]; then
+      # QUIC 不支持 uTLS；alpn 需显式给 h3
+      tls_json="{\"enabled\":$tls_enabled,\"server_name\":\"$outbound_sni\",\"insecure\":$outbound_insecure"
+      [ -n "$outbound_alpn" ] && tls_json="$tls_json,\"alpn\":[\"$outbound_alpn\"]"
+    else
+      tls_json="{\"enabled\":$tls_enabled,\"server_name\":\"$outbound_sni\",\"insecure\":$outbound_insecure,\"utls\":{\"enabled\":true,\"fingerprint\":\"$outbound_fingerprint\"}"
+    fi
     [ "$outbound_security" = "reality" ] && tls_json="$tls_json,\"reality\":{\"enabled\":true,\"public_key\":\"$outbound_reality_pbk\",\"short_id\":\"$outbound_reality_sid\"}"
     tls_json="$tls_json}"
     jq_outbound="$jq_outbound,\"tls\":$tls_json"

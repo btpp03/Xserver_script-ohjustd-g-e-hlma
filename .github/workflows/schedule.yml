@@ -35,7 +35,7 @@ jobs:
     - name: Run Extension Script
       env:
         USERS_JSON: ${{ secrets.USERS_JSON }}
-        PROXY_SERVER: ${{ env.PROXY_SERVER }}
+        # PROXY_SERVER 由上一步 setup_proxy.sh 写入 GITHUB_ENV，这里不要再显式置空
         TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
       run: python xserver_renew.py
