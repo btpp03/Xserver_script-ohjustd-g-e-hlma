@@ -333,27 +333,17 @@ def dismiss_login_dialogs(sb, max_rounds: int = 3) -> bool:
 # ================== XServer 登录 ==================
 def xserver_login(sb, account: str, password: str) -> bool:
     """返回是否登录成功(已进入面板)；Turnstile 偶发失败时刷新重来一次"""
-    for attempt in range(1, 3):
+    for attempt in range(1, 4):
         if attempt > 1:
-            logger.info(f"登录流程重试 {attempt}/2")
+            logger.info(f"登录流程重试 {attempt}/3")
             time.sleep(5)
         if _xserver_login_once(sb, account, password):
             return True
     return False
 
 
-def _xserver_login_once(sb, account: str, password: str) -> bool:
-    """单次登录尝试"""
-    logger.info("访问 XServer 登录页...")
-    sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=8)
-    time.sleep(4)
-
-    if is_cloudflare_interstitial(sb):
-        logger.info("检测到 CF 整页挑战，先处理")
-        bypass_cloudflare_interstitial(sb)
-        time.sleep(3)
-
-    # 登录表单字段
+def _fill_login_form(sb, account: str, password: str) -> bool:
+    """在当前页填写账号密码；表单未加载返回 False"""
     id_filled = False
     id_selectors = [
         'input#xserver_user_login',
@@ -364,7 +354,7 @@ def _xserver_login_once(sb, account: str, password: str) -> bool:
     ]
     for sel in id_selectors:
         try:
-            sb.wait_for_element_visible(sel, timeout=4)
+            sb.wait_for_element_visible(sel, timeout=6)
             sb.clear(sel)
             sb.type(sel, account)
             id_filled = True
@@ -376,7 +366,7 @@ def _xserver_login_once(sb, account: str, password: str) -> bool:
     pw_filled = False
     for sel in ['input#user_password', 'input[name="xpassword"]', 'input[name="password"]', 'input[type="password"]']:
         try:
-            sb.wait_for_element_visible(sel, timeout=4)
+            sb.wait_for_element_visible(sel, timeout=6)
             sb.clear(sel)
             sb.type(sel, password)
             pw_filled = True
@@ -384,10 +374,36 @@ def _xserver_login_once(sb, account: str, password: str) -> bool:
             break
         except:
             continue
+    return id_filled and pw_filled
 
-    if not id_filled or not pw_filled:
+
+def _xserver_login_once(sb, account: str, password: str) -> bool:
+    """单次登录尝试；页面加载超时/表单没出来时自动重开一次"""
+    filled = False
+    for load_try in range(1, 3):
+        logger.info("访问 XServer 登录页..." + ("" if load_try == 1 else f"（第 {load_try} 次）"))
+        try:
+            sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=8)
+        except Exception as e:
+            logger.warning(f"打开登录页异常: {e}")
+            time.sleep(5)
+            continue
+        time.sleep(4)
+
+        if is_cloudflare_interstitial(sb):
+            logger.info("检测到 CF 整页挑战，先处理")
+            bypass_cloudflare_interstitial(sb)
+            time.sleep(3)
+
+        filled = _fill_login_form(sb, account, password)
+        if filled:
+            break
         sp = screenshot_path("01-no-form")
         safe_screenshot(sb, sp)
+        logger.warning(f"未找到登录表单字段（第 {load_try} 次），稍后重开")
+        time.sleep(5)
+
+    if not filled:
         logger.error("未找到登录表单字段")
         return False
 
