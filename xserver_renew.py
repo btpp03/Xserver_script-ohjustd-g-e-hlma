@@ -25,9 +25,6 @@ LOGIN_URL = "https://secure.xserver.ne.jp/xapanel/login/xmgame"
 OUTPUT_DIR = Path("output/screenshots")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-# 登录失败(Turnstile 偶发超时)时的重试
-LOGIN_ATTEMPTS = 2
-LOGIN_RETRY_DELAY = 15
 # 登录后可能弹出的「パスキー/二段階認証」设置引导框里的取消类按钮
 DIALOG_DISMISS_TEXTS = [
     "あとで設定する",
@@ -210,7 +207,25 @@ def bypass_cloudflare_interstitial(sb, max_attempts: int = 3) -> bool:
     return False
 
 
-def wait_for_turnstile_success(sb, timeout: int = 25) -> bool:
+def turnstile_state(sb) -> dict:
+    """读取 Turnstile 挂件状态, 便于日志判断卡在哪一步"""
+    try:
+        return sb.execute_script('''
+            var resp = document.querySelector('input[name="cf-turnstile-response"]');
+            var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+            var body = document.body ? document.body.innerText : "";
+            return {
+                token: resp && resp.value ? resp.value.length : 0,
+                iframe: !!iframe,
+                state: iframe ? (iframe.getAttribute("data-state") || "") : "",
+                err: /失敗|エラー|error/i.test(body) && /セキュリティチェック/i.test(body)
+            };
+        ''')
+    except Exception:
+        return {}
+
+
+def wait_for_turnstile_success(sb, timeout: int = 30) -> bool:
     logger.info("等待 Turnstile 验证...")
     start = time.time()
     while time.time() - start < timeout:
@@ -220,6 +235,7 @@ def wait_for_turnstile_success(sb, timeout: int = 25) -> bool:
                 if (resp && resp.value && resp.value.length > 20) return true;
                 var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
                 if (iframe && iframe.getAttribute("data-state") === "solved") return true;
+                if (document.querySelector('span.cf-turnstile-success, div.cf-turnstile-success')) return true;
                 return false;
             ''')
             if ok:
@@ -228,23 +244,36 @@ def wait_for_turnstile_success(sb, timeout: int = 25) -> bool:
         except:
             pass
         time.sleep(1)
-    logger.warning("⏰ Turnstile 验证超时")
+    st = turnstile_state(sb)
+    logger.warning(f"⏰ Turnstile 验证超时 (token={st.get('token')}, iframe={st.get('iframe')}, state={st.get('state')})")
     return False
 
 
 def solve_turnstile(sb) -> bool:
-    """优先等自动完成; 否则用物理鼠标点验证框"""
-    if wait_for_turnstile_success(sb, timeout=6):
+    """优先等自动完成; 否则用物理鼠标点验证框, 多次失败换 reload/CF 专用处理"""
+    if wait_for_turnstile_success(sb, timeout=10):
         return True
-    for attempt in range(3):
+    for attempt in range(4):
         try:
             sb.uc_gui_click_captcha()
             logger.info(f"UC 点击验证码第 {attempt+1} 次")
         except Exception as e:
             logger.warning(f"UC 点击异常: {e}")
-        time.sleep(2)
-        if wait_for_turnstile_success(sb, timeout=10):
+            try:
+                cf_click = getattr(sb, "uc_gui_click_cf", None)
+                if cf_click:
+                    cf_click()
+                    logger.info("已用 uc_gui_click_cf 兜底")
+            except Exception as e2:
+                logger.warning(f"uc_gui_click_cf 异常: {e2}")
+        time.sleep(3)
+        if wait_for_turnstile_success(sb, timeout=15):
             return True
+        st = turnstile_state(sb)
+        logger.info(f"点击后挂件状态: token={st.get('token')} state={st.get('state')} err={st.get('err')}")
+        if st.get("err"):
+            logger.warning("页面提示安全检查失败，需刷新重来")
+            return False
     logger.warning("Turnstile 多次尝试后未显式通过，尝试直接提交")
     return False
 
@@ -303,7 +332,18 @@ def dismiss_login_dialogs(sb, max_rounds: int = 3) -> bool:
 
 # ================== XServer 登录 ==================
 def xserver_login(sb, account: str, password: str) -> bool:
-    """返回是否登录成功(已进入面板)"""
+    """返回是否登录成功(已进入面板)；Turnstile 偶发失败时刷新重来一次"""
+    for attempt in range(1, 3):
+        if attempt > 1:
+            logger.info(f"登录流程重试 {attempt}/2")
+            time.sleep(5)
+        if _xserver_login_once(sb, account, password):
+            return True
+    return False
+
+
+def _xserver_login_once(sb, account: str, password: str) -> bool:
+    """单次登录尝试"""
     logger.info("访问 XServer 登录页...")
     sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=8)
     time.sleep(4)
@@ -352,7 +392,12 @@ def xserver_login(sb, account: str, password: str) -> bool:
         return False
 
     if is_turnstile_present(sb):
-        solve_turnstile(sb)
+        st_ok = solve_turnstile(sb)
+        st = turnstile_state(sb)
+        logger.info(f"Turnstile 状态: solved={st_ok} token={st.get('token')} state={st.get('state')} err={st.get('err')}")
+        if not st_ok and st.get("err"):
+            logger.warning("安全检查失败，跳过提交，等待整流程重试")
+            return False
     else:
         logger.info("当前页面无 Turnstile 挂件")
 
@@ -617,14 +662,10 @@ def xserver_extend(sb, account: str) -> tuple:
 
 
 def renew_with_login(sb_kwargs: dict, account: str, password: str) -> tuple:
-    """登录并续期；登录失败(Turnstile 偶发超时)时重试 LOGIN_ATTEMPTS 次"""
-    for attempt in range(1, LOGIN_ATTEMPTS + 1):
-        with SB(**sb_kwargs) as sb:
-            if xserver_login(sb, account, password):
-                return xserver_extend(sb, account)
-        if attempt < LOGIN_ATTEMPTS:
-            logger.warning(f"登录失败，{LOGIN_RETRY_DELAY}s 后重试 ({attempt}/{LOGIN_ATTEMPTS})")
-            time.sleep(LOGIN_RETRY_DELAY)
+    """登录并续期（xserver_login 内部已含一次整流程重试）"""
+    with SB(**sb_kwargs) as sb:
+        if xserver_login(sb, account, password):
+            return xserver_extend(sb, account)
     raise RuntimeError("登录失败")
 
 
