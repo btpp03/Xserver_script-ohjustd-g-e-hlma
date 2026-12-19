@@ -447,16 +447,30 @@ if ! pgrep -f sing-box > /dev/null; then
 fi
 
 echo "[INFO] 测试代理连接..."
-for i in {1..3}; do
-  if curl -x socks5://127.0.0.1:1080 -s --max-time 15 https://api.ipify.org > /dev/null 2>&1; then
-    echo "[INFO] ✅ 代理连接成功"
-    echo "IS_PROXY=true" >> $GITHUB_ENV
-    echo "PROXY_SERVER=socks5://127.0.0.1:1080" >> $GITHUB_ENV
-    exit 0
-  fi
-  echo "[WARN] 尝试 $i/3..."
-  sleep 3
+ok=0
+for round in 1 2 3; do
+  for i in 1 2 3 4 5; do
+    out=$(curl -x socks5h://127.0.0.1:1080 -s --max-time 12 https://api.ipify.org 2>/dev/null)
+    if [ -n "$out" ]; then
+      echo "[INFO] ✅ 代理连接成功 (exit IP: $out)"
+      echo "IS_PROXY=true" >> $GITHUB_ENV
+      echo "PROXY_SERVER=socks5://127.0.0.1:1080" >> $GITHUB_ENV
+      ok=1
+      break
+    fi
+    echo "[WARN] 第 $round 轮 尝试 $i/5..."
+    sleep 4
+  done
+  [ "$ok" = "1" ] && break
+  echo "[WARN] 重启 sing-box 后再试（第 $round 轮失败）"
+  pkill -f "sing-box run" 2>/dev/null || true
+  sleep 2
+  ./sing-box run -c sing-box-config.json > sing-box.log 2>&1 &
+  sleep 5
 done
+if [ "$ok" = "1" ]; then
+  exit 0
+fi
 
 echo "[ERROR] ❌ 代理连接失败"
 echo "---- sing-box 日志 ----"
