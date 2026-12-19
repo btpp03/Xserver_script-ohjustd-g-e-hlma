@@ -25,6 +25,20 @@ LOGIN_URL = "https://secure.xserver.ne.jp/xapanel/login/xmgame"
 OUTPUT_DIR = Path("output/screenshots")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+# 登录失败(Turnstile 偶发超时)时的重试
+LOGIN_ATTEMPTS = 2
+LOGIN_RETRY_DELAY = 15
+# 登录后可能弹出的「パスキー/二段階認証」设置引导框里的取消类按钮
+DIALOG_DISMISS_TEXTS = [
+    "あとで設定する",
+    "あとで設定",
+    "後で設定する",
+    "今はしない",
+    "スキップ",
+    "キャンセル",
+    "閉じる",
+]
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -235,6 +249,58 @@ def solve_turnstile(sb) -> bool:
     return False
 
 
+def dismiss_login_dialogs(sb, max_rounds: int = 3) -> bool:
+    """关闭登录后弹出的「パスキー/二段階認証」引导框(点「あとで設定する」等), 否则会挡住导航点击
+    返回是否关闭过弹窗"""
+    dismissed = False
+    for _ in range(max_rounds):
+        clicked = None
+        try:
+            clicked = sb.execute_script(
+                """
+                var texts = arguments[0];
+                function visible(n) {
+                    var st = window.getComputedStyle(n);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    var r = n.getBoundingClientRect();
+                    return r.width > 2 && r.height > 2;
+                }
+                var nodes = document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]');
+                for (var j = 0; j < texts.length; j++) {
+                    for (var i = 0; i < nodes.length; i++) {
+                        var n = nodes[i];
+                        if (!visible(n)) continue;
+                        var t = (n.innerText || n.value || '').trim().replace(/\s+/g, '');
+                        if (t === texts[j] || t.indexOf(texts[j]) === 0) {
+                            n.click();
+                            return t;
+                        }
+                    }
+                }
+                // 兜底: 在含「パスキー」字样的弹窗里点右上角关闭按钮
+                var modals = document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open], .modal, [class*="modal"]');
+                for (var k = 0; k < modals.length; k++) {
+                    var m = modals[k];
+                    if (!visible(m)) continue;
+                    var mt = m.innerText || '';
+                    if (mt.indexOf('パスキー') === -1 && mt.indexOf('二段階') === -1) continue;
+                    var close = m.querySelector('button.close, [aria-label*="閉じる"], [aria-label*="close" i], .modal-close, .close');
+                    if (close && visible(close)) { close.click(); return '__close__'; }
+                }
+                return null;
+                """,
+                DIALOG_DISMISS_TEXTS,
+            )
+        except Exception as e:
+            logger.warning(f"关闭弹窗脚本异常: {e}")
+        if not clicked:
+            break
+        dismissed = True
+        logger.info(f" 已关闭登录后弹窗（点击: {clicked}）")
+        time.sleep(2)
+    return dismissed
+
+
 # ================== XServer 登录 ==================
 def xserver_login(sb, account: str, password: str) -> bool:
     """返回是否登录成功(已进入面板)"""
@@ -313,25 +379,34 @@ def xserver_login(sb, account: str, password: str) -> bool:
         return False
 
     logger.info("等待登录完成...")
-    time.sleep(6)
-
+    time.sleep(4)
     current_url = sb.get_current_url()
+    # 轮询等 URL 离开登录页（Turnstile 慢的时候固定 sleep 会误判）
+    deadline = time.time() + 30
+    while time.time() < deadline and "/xapanel/login" in current_url:
+        time.sleep(1.5)
+        current_url = sb.get_current_url()
     logger.info(f"登录后 URL: {current_url}")
 
+    if "/xapanel/login" in current_url or "/login" in current_url:
+        # 注意: 登录页上有「登録済みの方はこちら」的 a[href*=xmgame] 链接, 不能拿它当登录成功标志
+        sp = screenshot_path("03-login-failed")
+        safe_screenshot(sb, sp)
+        dump_text(sb, "03-login-failed")
+        logger.error("仍停留在登录页，登录失败")
+        return False
+
+    # 登录后的「パスキー/二段階認証」引导弹窗，会挡住后续点击
+    dismiss_login_dialogs(sb)
+
     found_manage = False
-    for sel in ['a:has-text("ゲーム管理")', 'link=ゲーム管理', 'a[href*="xmgame"]']:
+    for sel in ['a:has-text("ゲーム管理")', 'link=ゲーム管理', 'a[href*="/xmgame/index"]', 'a[href*="/xmgame/game/index"]']:
         try:
             sb.wait_for_element_visible(sel, timeout=8)
             found_manage = True
             break
         except:
             continue
-
-    if not found_manage and "/login" in current_url:
-        sp = screenshot_path("03-login-failed")
-        safe_screenshot(sb, sp)
-        logger.error("仍停留在登录页，登录失败")
-        return False
 
     if not found_manage and is_turnstile_present(sb):
         # 可能 Turnstile 没通过
@@ -436,16 +511,21 @@ def xserver_extend(sb, account: str) -> tuple:
     sp = screenshot_path("04-managed")
     safe_screenshot(sb, sp)
 
+    # 进函数前先关掉可能残留的引导弹窗
+    dismiss_login_dialogs(sb)
+
     # 进入游戏管理
     if not click_nav(sb, "ゲーム管理", timeout=10):
         # 再试一次 (可能列表页需要点服务器卡片)
         try:
-            sb.execute_script('document.querySelector(\'a[href*="xmgame"]\').click()')
+            sb.execute_script('document.querySelector(\'a[href*="xmgame/index"]\')?.click()')
             time.sleep(3)
             switch_to_new_tab(sb)
         except Exception as e:
             return False, f"点击ゲーム管理失败: {e}", sp
-    time.sleep(4)
+    time.sleep(3)
+    dismiss_login_dialogs(sb)
+    time.sleep(1)
 
     sp2 = screenshot_path("05-game-panel")
     safe_screenshot(sb, sp2)
@@ -536,6 +616,18 @@ def xserver_extend(sb, account: str) -> tuple:
     return True, msg, sp_final
 
 
+def renew_with_login(sb_kwargs: dict, account: str, password: str) -> tuple:
+    """登录并续期；登录失败(Turnstile 偶发超时)时重试 LOGIN_ATTEMPTS 次"""
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        with SB(**sb_kwargs) as sb:
+            if xserver_login(sb, account, password):
+                return xserver_extend(sb, account)
+        if attempt < LOGIN_ATTEMPTS:
+            logger.warning(f"登录失败，{LOGIN_RETRY_DELAY}s 后重试 ({attempt}/{LOGIN_ATTEMPTS})")
+            time.sleep(LOGIN_RETRY_DELAY)
+    raise RuntimeError("登录失败")
+
+
 # ================== 主函数 ==================
 def main():
     try:
@@ -575,19 +667,15 @@ def main():
                 if proxy:
                     sb_kwargs["proxy"] = proxy
 
-                with SB(**sb_kwargs) as sb:
-                    logged_in = xserver_login(sb, account, password)
-                    if not logged_in:
-                        raise RuntimeError("登录失败")
-                    ok, msg, sp = xserver_extend(sb, account)
-                    # 「未到可续期窗口」属正常状态，默认不推送，避免每天刷屏
-                    quiet = msg.startswith("未到可续期窗口") and os.environ.get("NOTIFY_ALL", "0") != "1"
-                    if quiet:
-                        logger.info("⏭ 未到窗口，跳过通知")
-                    else:
-                        notify_telegram(account, ok, msg, sp)
-                    if not ok:
-                        all_ok = False
+                ok, msg, sp = renew_with_login(sb_kwargs, account, password)
+                # 「未到可续期窗口」属正常状态，默认不推送，避免每天刷屏
+                quiet = msg.startswith("未到可续期窗口") and os.environ.get("NOTIFY_ALL", "0") != "1"
+                if quiet:
+                    logger.info("⏭ 未到窗口，跳过通知")
+                else:
+                    notify_telegram(account, ok, msg, sp)
+                if not ok:
+                    all_ok = False
             except Exception as e:
                 logger.exception(f"账号 {mask_email(account)} 处理异常")
                 notify_telegram(account, False, str(e))
